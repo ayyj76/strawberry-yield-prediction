@@ -2,13 +2,15 @@
 
 基于视频流的草莓产量预测**纯算法与工程流水线**，当前不含任何前端 / Web / GUI。
 
-> **当前进度：Step 8 —— 真数据实验包。小目标分辨率消融（640 vs 960）、分支 2
-> 真实三档标签评测与无泄漏阈值校准、强高光注入消融、零 Mock 全链路实跑全部完成，
-> 结果汇总在 `outputs/step8_experiments/benchmark_summary.md`；全量 350 用例通过。**
+> **当前进度：Step 11 —— 第二数据源 StrawDI_Db1 接入与混训验证。**
+> 在 Zenodo 6656332（170 图）之外接入 StrawDI_Db1（3100 图 / 17,938 实例），
+> 并用三臂对照（单域 / 单域 / 混训）证实混训在目标域仅 −1.2 pt、新域 +27.6 pt；
+> **全量 370 用例通过。**
 > Step 1 骨架与核心数据契约；Step 2 类无关分割器与训练/推理脚本；
 > Step 3 分支 2 抗反光成熟度与遮挡初估；Step 4 CMC 追踪与 Top-K 最佳帧；
 > Step 5 幂律估重与逐果物候推演；Step 6 异常复核、主调度器与统一 CLI；
-> Step 7 真实数据 / 权重全自动拉取与诊断工具链。
+> Step 7 真实数据 / 权重全自动拉取与诊断工具链；Step 8 真数据实验包
+> （640/960 消融、三档真值评测、高光注入、零 Mock 全链路）。
 > 数据与权重均来自公开免登录源（详见 `data/processed/agnostic_seg/dataset_source.json`）。
 
 ---
@@ -146,7 +148,7 @@ bisai/
   `scipy` 仅作可选加速（缺失自动回退），全部单元测试离线可跑。
 
 ```bash
-# 全量单元测试（Step 1~8，共 350 用例，全部离线）
+# 全量单元测试（Step 1~11，共 370 用例，全部离线）
 py -3.10 -m unittest discover -s tests -v
 
 # 0) 环境自检 + 自动多线程下载 yolo11n-seg.pt（Step 7；代理自动探测 7890）
@@ -445,7 +447,12 @@ report2 = StrawberryYieldPipeline.from_config().run_from_manifest(
 | 对象 | 来源 | 许可证 / 说明 |
 |---|---|---|
 | 预训练权重 | `github.com/ultralytics/assets` releases `v8.3.0/yolo11n-seg.pt` | 6.18 MB，`task=segment`，80 类 COCO |
-| 真实数据集 | Zenodo record `6656332`（DOI `10.5281/zenodo.6656332`）| **CC-BY-4.0**，Machado, Pedro，2022-06-17 |
+| 真实数据集 A | Zenodo record `6656332`（DOI `10.5281/zenodo.6656332`）| **CC-BY-4.0**，Machado, Pedro，2022-06-17 |
+| 真实数据集 B | StrawDI_Db1（DOI `10.5281/zenodo.14648985`）| **仅学术 / 非商业用途，禁止再分发** |
+
+> 两个数据集均**不随本仓库分发**：`data/` 与 `weights/` 已在 `.gitignore` 中排除，
+> 由 `scripts/fetch_and_prepare_dataset.py --source zenodo|strawdi` 在本地按需拉取转换。
+> 复用时请遵守各自的许可证，特别是 StrawDI_Db1 的「禁止再分发」条款。
 
 数据集原始形态：**222 张真实温室草莓照片（640×360）+ 222 个 labelme JSON**，
 共 3133 个多边形，其中草莓果实 1768 个（`Mature` 785 / `Green` 692 /
