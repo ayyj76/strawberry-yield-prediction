@@ -1,0 +1,393 @@
+# =============================================================================
+# 草莓植物工厂产量预测系统 —— 全局流水线配置（路线 A：两阶段解耦）
+# -----------------------------------------------------------------------------
+# Step 1：仅提供参数占位与默认值。
+# Step 2：分支 1（类无关实例分割）已实现，补充其推理 / 训练所需默认项。
+# Step 3：分支 2（抗反光成熟度判别）+ 单帧几何遮挡初估已实现，
+#         补齐全部可调参数，便于入企拿到真实补光视频后直接调参与做消融实验。
+# Step 4：跨帧追踪 / 相机运动补偿去重 / 最佳观测帧筛选 / 空间按层归属已实现，
+#         tracking 段全面落地，所有阈值均为消融实验可调项。
+# Step 5：下游物理估重（尺度标定 + 遮挡补全 + 幂律估重）与 7~14 天生长状态转移
+#         预测（Logistic 物候推演 + 空间热力分布）已实现，downstream 段落地。
+# Step 6：异常复核（果级 FP/FN + 帧级画质/漏检）与全链路主调度器已实现，review /
+#         pipeline 段落地，路线 A 纯算法系统收官。
+# Step 7：解除「禁止联网下载」限制，补齐数据与权重自动拉取、真数据质检、抗反光
+#         消融与视频 CMC 诊断工具链，data / diagnostics 段落地。
+# Step 8：真数据消融基准（A0/A1 小目标分割）+ 分支 2 三档真值评测与无泄漏校准
+#         + 零 Mock 全链路实跑，experiments 段落地。
+#         注意：runtime.imgsz 仍保持 640 —— 它是部署默认值，Step 8 的 A1 若胜出，
+#         由 scripts/run_pipeline.py --imgsz 显式覆盖，不改动全局默认，
+#         以免影响既有 341 个用例与线上口径。
+#         路径一律相对项目根目录，由 pathlib 解析（Windows / Linux 通用）。
+# Step 11：接入第二数据源 StrawDI_Db1（3100 图 / 17,938 实例），落地
+#         scripts/prepare_strawdi.py（逐划分配对，规避跨划分同名）、
+#         scripts/combine_datasets.py（硬链接混训集）、scripts/eval_cross_domain.py、
+#         scripts/analyze_domain_gap.py 与 scripts/run_combined_ablation.py。
+#         三臂对照结论：混训相对单域在目标域仅 -1.0 pt，在新域 +29.4 pt。
+# =============================================================================
+
+version: "0.9.0-step11"
+architecture: "route_A_two_stage_decoupled"
+
+# -----------------------------------------------------------------------------
+# 设备 / 推理参数（RTX 4060 Ti Laptop, 8GB 显存）
+# -----------------------------------------------------------------------------
+runtime:
+  device: 0                # 0 = cuda:0；"cpu" = 回退到 CPU
+  imgsz: 640
+  batch: 8
+  retina_masks: true       # Ultralytics 高分辨率掩码
+  half: false              # 8GB 显存下可按需开启 FP16
+  num_workers: 4
+  seed: 42
+
+# -----------------------------------------------------------------------------
+# 模型权重路径（Step 7：scripts/setup_environment.py 自动下载预训练权重）
+# -----------------------------------------------------------------------------
+models:
+  weights_root: "weights"
+  # Step 8 消融胜出的真实权重，训练于 imgsz=960：推理时必须 --imgsz 960
+  #（或把 runtime.imgsz 改成 960），否则掩码精度会下降；run_pipeline 检测到
+  # 不一致时会打印告警，不会静默降级。
+  segmenter_weights: "weights/best_real_v2.pt"
+  train_base_weights: "weights/yolo11n-seg.pt"             # 训练起点（COCO 预训练，自动下载）
+  ripeness_weights: null                                   # 分支2 可选轻量分类头（Step3 默认关闭）
+  tracker_reid_weights: null                               # 追踪 ReID（占位，Step4 不使用）
+  calibration_file: "configs/calibration_placeholder.yaml" # 占位
+
+# -----------------------------------------------------------------------------
+# 上游视觉感知层
+# -----------------------------------------------------------------------------
+perception:
+  segmentation:            # 分支 1：类无关实例分割（Step 2 已实现）
+    conf_threshold: 0.25   # 推理置信度阈值
+    iou_threshold: 0.45    # NMS IoU 阈值
+    max_det: 300
+    min_pixel_area: 20.0   # 过滤极小误检（占位）
+    classes: null          # 类无关，不做成熟度区分
+    retina_masks: true     # 强制：掩码回到原图分辨率，保证 pixel_area 精确
+    border_margin_px: 3    # bbox / 掩码距图像四边 <= 3px 判定为截断果
+    mask_binary_threshold: 0.5      # 掩码二值化阈值
+    occlusion_ratio_default: 0.0    # 分支1 不估计遮挡，留待下游修正
+
+  ripeness:                # 分支 2：抗反光成熟度判别（Step 3 已实现）
+    # --- 连续成熟度分数 -> 三档标签的分段阈值 ---
+    green_max: 0.35        # score <  0.35        -> GREEN
+    turning_max: 0.75      # 0.35 <= score < 0.75 -> TURNING
+                           # score >= 0.75        -> RIPE
+    score_output_range: [0.0, 1.0]
+
+    # --- 步骤 1：边界微腐蚀（削弱绿叶 / 背景渗色）---
+    erode_kernel_px: 2     # 核大小；偶数自动升为奇数(3x3)保证对称；0 / 1 = 关闭
+    min_mask_pixels_for_erode: 16   # 极小果实跳过腐蚀，防止掩码整体消失
+
+    # --- 步骤 2：植物工厂强补光高光抑制（消融开关）---
+    enable_anti_glare: true         # false = 关闭高光剔除，用于消融对比
+    glare_v_min: 235               # HSV 中 V >= 235 且 S <= 45 判为镜面高光
+    glare_s_max: 45
+    min_valid_pixel_ratio: 0.15    # 剔除高光后有效像素占比低于此值 -> 安全回退，避免除零
+
+    # --- 步骤 3：双色域连续成熟度打分 ---
+    # HSV 红色跨 0 / 180 两端：H <= hsv_red_h_low 或 H >= hsv_red_h_high
+    hsv_red_h_low: 12
+    hsv_red_h_high: 165
+    hsv_s_min: 60                  # 转红像素的最小饱和度（排除粉白/灰白）
+    hsv_v_min: 40                  # 转红像素的最小亮度（排除暗噪点）
+    # CIE Lab a* 通道：OpenCV 8-bit 下 128 为中性偏白，偏绿 < 128、偏红 > 128
+    lab_a_low: 110                 # 归一化下界（<= 视为青果）
+    lab_a_high: 180                # 归一化上界（>= 视为深红成熟）
+    w_hsv_red: 0.55                # HSV 转红面积占比权重
+    w_lab_a: 0.45                  # Lab a* 归一化红绿强度权重
+
+    # --- 步骤 4：预留轻量 CNN 分类概率融合位（默认关闭，仅走物理色彩通道）---
+    classifier_fusion:
+      enabled: false
+      weight: 0.0                  # 融合权重 0~1；0 表示完全不参与
+      source: null                 # 外部分类头输出（ripe 概率）来源占位
+
+  occlusion:               # 单帧几何遮挡初估（Step 3 已实现，纯几何无 DL 依赖）
+    neighbor_dilate_px: 3          # 邻果掩码膨胀像素，用于判定果簇接触
+    w_neighbor_contact: 0.85       # 邻果边界接触率权重
+    w_solidity_deficit: 0.85       # 凸包完整度亏损权重
+    solidity_deficit_scale: 0.25   # 1 - area/hull_area 的归一化尺度
+    solidity_noise_floor: 0.02     # 像素离散化造成的固有亏损，低于此不计遮挡
+    truncated_penalty: 0.30        # is_truncated 时的基础遮挡下限
+    boundary_kernel_px: 3          # 提取掩码内边界环的结构元大小
+
+# -----------------------------------------------------------------------------
+# 跨帧追踪、相机运动补偿去重与最佳观测帧采样（Step 4 已实现）
+# -----------------------------------------------------------------------------
+tracking:
+  backend: "cmc_best_frame"        # Step 4 实现：CmcBestFrameTracker
+
+  # --- 相机运动补偿 CMC（消融开关）---
+  # 下采样灰度图上的 goodFeaturesToTrack + calcOpticalFlowPyrLK
+  # + estimateAffinePartial2D(RANSAC) + 内点精修，估计 prev -> curr 的 2x3 仿射。
+  # 图像缺失 / 特征点不足 / 估计不可靠时安全退化为单位矩阵（无补偿）。
+  enable_cmc: true
+  cmc_downscale: 0.5
+  cmc_max_corners: 200
+  cmc_quality_level: 0.01
+  cmc_min_distance: 7
+  cmc_win_size: 21                 # LK 搜索窗；过大易被粗尺度平滑纹理误导
+  cmc_max_level: 3                 # LK 金字塔层数
+  cmc_flow_residual_px: 2.5        # 内点精修时相对中位光流的残差阈值（下采样后像素）
+  cmc_min_points: 6                # 少于该点数直接放弃补偿
+  cmc_min_inlier_ratio: 0.20       # RANSAC 内点比例下限（平移场景中误匹配较多，不宜过高）
+  cmc_reproj_threshold: 2.5        # RANSAC 重投影误差阈值
+  cmc_max_translation_px: 200.0    # 异常平移保护，超过则退化为单位矩阵
+
+  # --- 两阶段关联与遮挡保持（BoT-SORT / ByteTrack 思路）---
+  high_conf_thresh: 0.5            # seg_conf >= 该值进入第一阶段关联
+  low_conf_thresh: 0.15            # 该值 <= seg_conf < high 进入第二阶段「挽救」
+  iou_match_thresh: 0.3            # 第一阶段 IoU 匹配阈值
+  low_conf_iou_thresh: 0.2         # 第二阶段放宽的 IoU 阈值
+  min_hits: 3                      # 命中帧数 < 3 的瞬时幽灵轨迹直接丢弃
+  max_age: 15                      # 连续未匹配超过 15 帧才结算 / 允许新 ID
+
+  # --- 最佳观测帧筛选（Top-K 质量打分 + 中位数聚合）---
+  best_frame:
+    top_k: 3                       # 只取质量分最高的 Top-K 帧（禁止全周期直接平均）
+    max_occlusion_ratio: 0.35      # 诊断用：最佳帧遮挡上限提示
+    weights:
+      not_truncated: 0.35          # 无边缘截断权重
+      low_occlusion: 0.30          # 低遮挡权重（1 - occlusion_ratio）
+      center: 0.15                 # 靠近画面水平中心权重（减少边缘透视畸变）
+      seg_conf: 0.20               # 分割置信度权重
+
+  # --- 空间按层 / 区段映射 ---
+  room_id: "R01"
+  layer_y_splits: [0.33, 0.67]    # 归一化纵坐标切分，3 层输出 L1 / L2 / L3
+  zone_frame_span: 150            # 每 150 帧划一个巡检区段 Z01 / Z02 ...
+  default_frame_shape: [480, 640] # 仅「无图像帧」的离线检测序列用于归一化纵坐标的兜底 (H, W)
+  mid_screen_margin: 0.10         # 诊断「画面中间消失」的中心安全边距（归一化）
+
+# -----------------------------------------------------------------------------
+# 下游物理估重与时序预测（Step 5 已实现，纯 NumPy / OpenCV / 标准库）
+# -----------------------------------------------------------------------------
+downstream:
+  calibration:                      # 物理尺度标定（像素 -> 毫米）
+    default_mm_per_pixel: 0.25      # 未分层命中时的全局尺度系数
+    layer_mm_per_pixel:             # 分层独立标定（层架高度 / 镜头距离差异）
+      L1: 0.25
+      L2: 0.25
+      L3: 0.25
+    reference_object_mm: null       # 标定参照物真实尺寸（入企用标定板填写）
+    depth_compensation: true        # 预留：景深方向尺度补偿开关
+    mm2_per_cm2: 100.0              # 单位换算常数，1 cm² = 100 mm²
+
+  weight_estimator:                 # 异速生长幂律估重（PowerLawWeightEstimator）
+    # --- 遮挡面积补全（Amodal 修正，C0 / C1 消融开关）---
+    enable_occlusion_correction: true   # false = C0 基线（直接用可见像素面积）
+    occlusion_recovery_gain: 0.85       # 遮挡区域可还原比例
+    min_visible_ratio: 0.35             # 可见比例下限，防止除零 / 面积爆炸
+    # --- 幂律估重先验：W = alpha * A_cm2^beta * (1 + gamma * M) ---
+    alpha: 1.45                     # 异速生长系数（小样本校准的主要目标）
+    beta: 1.50                      # 面积指数，^3/2 几何投影强先验
+    gamma_ripeness: 0.12            # 成熟度（密度 / 含水）修正
+    # --- 单果重区间不确定性 ---
+    base_rel_uncertainty: 0.08      # 基础相对半宽
+    occlusion_rel_uncertainty: 0.28 # 遮挡每单位带来的额外相对半宽
+    min_weight_g: 0.5               # 数值安全下限（g）
+    max_weight_g: 500.0             # 数值安全上限（g）
+    # --- 小样本闭式校准（对数空间岭回归）---
+    calibration:
+      ridge_lambda: 0.5             # 围绕 beta_anchor 的岭正则强度
+      beta_anchor: 1.50             # beta 正则锚点
+      fit_beta: false               # 默认仅校准 alpha，小样本更稳
+      min_samples: 5                # 少于该样本数拒绝校准
+
+  forecaster:                       # 逐果物候推演（LogisticGrowthForecaster）
+    horizon_days: 14                # 输出 day_offset = 0..14，共 15 天
+    harvest_ripeness_thresh: 0.75   # 跨过该分数即计入可采收
+    base_logistic_rate: 0.32        # 基准每日 Logistic 成熟速率
+    layer_rate_multipliers:         # 分层光照差异导致转色 / 膨大速率差异
+      L1: 1.15
+      L2: 1.00
+      L3: 0.85
+    weight_growth_gain: 0.45        # 未熟果继续膨大至采收的最大增重比例
+    harvest_loss_rate: 0.03         # 采收畸形 / 损耗折算率
+    horizon_uncertainty_per_day: 0.008  # 随预测天数递增的不确定性扩散项
+    score_epsilon: 0.02             # Logit 平滑截断，避免 log(0)
+    min_rate_multiplier: 0.30       # 在线校准速率倍率安全下限
+    max_rate_multiplier: 3.00       # 在线校准速率倍率安全上限
+    focus_window: [7, 14]           # 业务重点窗口（报表标注用）
+
+# -----------------------------------------------------------------------------
+# 异常复核：漏检 / 误检自动标定与农艺员复核队列（Step 6 已实现）
+# 设计原则：只「标记」不「删除」，所有规则可解释、可配置、可消融。
+# -----------------------------------------------------------------------------
+review:
+  # --- 果级疑似误检（FP）/ 低可靠度规则 ---
+  min_mean_seg_conf: 0.45          # 轨迹平均分割置信度过低 -> low_seg_conf
+  max_occlusion_ratio: 0.45        # 最佳帧遮挡依然严重 -> high_occlusion
+  min_weight_g: 3.0                # 单果估重中值下限（g）-> weight_out_of_range
+  max_weight_g: 65.0               # 单果估重中值上限（g）-> weight_out_of_range
+  min_stable_hits: 4               # 命中帧数低于该值 -> unstable_track
+
+  # --- 轨迹级疑似漏检（FN）规则，直接消费 tracker.get_track_diagnostics() ---
+  flag_mid_screen_drop: true       # 画面中央非边缘突然中断 -> mid_screen_track_drop
+  max_missed_streak_warn: 3        # 连续漏检达该值 -> frequent_track_loss
+
+  # --- 帧级疑似漏检 / 画质失效（轻量 OpenCV，无额外依赖）---
+  enable_frame_anomaly: true
+  blur_laplacian_min: 45.0         # 拉普拉斯方差低于该值 -> blur（巡检运动模糊）
+  frame_glare_ratio_max: 0.25      # 强过曝像素占比超过该值 -> glare
+  glare_v_min: 235                 # 与分支 2 高光判据保持一致
+  glare_s_max: 45
+  unsegmented_red_min_area_px: 180 # 掩码外高饱和红色连通块面积下限 -> suspected_miss
+  unsegmented_red_h_low: 12        # HSV 红色跨 0/180 两端（与分支 2 同口径）
+  unsegmented_red_h_high: 165
+  unsegmented_red_s_min: 60
+  unsegmented_red_v_min: 40
+  unsegmented_red_exclude_dilate_px: 3   # 掩码外扩像素，避免果实轮廓边缘误报
+
+  # --- 复核队列与复核卡片 ---
+  review_card_padding_px: 12       # 裁图外扩像素，保留上下文
+  max_frame_anomalies: 500         # 单次巡检帧级异常上限（防止长视频爆量）
+  max_review_cards: 200            # 复核卡片数量上限
+  enable_false_positive_check: true
+  enable_missing_detection_check: true
+  reason_labels:                   # 标准原因编码（写入 FruitRecord.review_reasons）
+    - "low_seg_conf"
+    - "high_occlusion"
+    - "weight_out_of_range"
+    - "unstable_track"
+    - "mid_screen_track_drop"
+    - "frequent_track_loss"
+
+# -----------------------------------------------------------------------------
+# 全链路主调度器默认参数（StrawberryYieldPipeline，Step 6 已实现）
+# -----------------------------------------------------------------------------
+pipeline:
+  output_dir: "outputs/run"
+  inspection_id_prefix: "INSP"
+  write_plots: true
+  write_review_cards: true
+  write_vis_video: false
+  retain_frames: false             # true = 保留全部帧供复核卡片裁剪（长视频慎用）
+  max_retained_frames: 200
+  fps: 25.0
+
+# -----------------------------------------------------------------------------
+# 真实数据拉取与质检（Step 7 已实现，全程免登录公开源）
+# -----------------------------------------------------------------------------
+data:
+  fetch:
+    provider: "zenodo"                 # zenodo / hf / github / local
+    zenodo_record: 6656332             # Strawberry dataset for Semantic Segmentation
+    license: "CC-BY-4.0"
+    raw_dir: "data/raw"
+    work_dir: "data/raw/strawberry_yolo"   # 统一后的 YOLO-seg 中间目录
+    processed_dir: "data/processed/agnostic_seg"
+    max_images: 600                    # > 该值才分层抽样；200~600 全量保留
+    val_ratio: 0.2                     # 源集无划分（或有重复泄漏）时的验证集比例
+    seed: 42
+    download_threads: 12               # 多线程分段下载并发数
+    proxy: "auto"                      # auto = 环境变量 → 本机 7890/1080 探测
+
+  qa:                                  # scripts/inspect_dataset.py 默认阈值
+    small_area_ratio: 0.01             # 实例面积占图 < 1% 记为小目标
+    medium_area_ratio: 0.10            # < 10% 记为中目标，其余为大目标
+    overlap_iou: 0.65                  # 同图 bbox IoU >= 该值记疑似粘连
+    sample_images: 16                  # 质检拼图抽样张数
+
+  # Step 11：第二数据源 StrawDI_Db1（裸土地膜俯拍，与 Zenodo 为不同域）
+  strawdi:
+    archive: "data/StrawDI_Db1.zip"    # 官方 Google Drive 单文件，4,392,323,486 字节
+    extracted_dir: "data/StrawDI_Db1/StrawDI_Db1"
+    layout: "<split>/img + <split>/label"   # label 为实例索引灰度图，0=背景
+    total_bytes: 4392323486
+    file_id: "1elFB-q9dgPbfnleA7qIrTb96Qsli8PZl"
+    doi: "10.5281/zenodo.14648985"
+    license: "Academic Use & Non-Commercial"  # 禁再分发
+    processed_dir: "data/processed/strawdi_seg"
+    expected_images: 3100              # 官方 2800 / 100 / 200
+    expected_instances: 17938
+
+  combined:                            # scripts/combine_datasets.py 产出的混训集
+    processed_dir: "data/processed/combined_seg"
+    prefix_map:                        # 数据集 -> 文件名前缀（规避跨集重名）
+      agnostic_seg: "z"
+      strawdi_seg: "s"
+    train_images: 2936                 # 136 + 2800
+    val_images: 134                    # 34 + 100
+    test_images: 200                   # 仅 StrawDI
+
+# -----------------------------------------------------------------------------
+# 真数据诊断工具链（Step 7 已实现）
+# -----------------------------------------------------------------------------
+diagnostics:
+  ripeness:                            # scripts/diagnose_ripeness.py
+    max_images: 4                      # 最多渲染多少张左右对比图
+    max_instances: 6                   # 单图最多标注实例数（避免文字重叠）
+    boundary_band: 0.05                # 阈值边界带宽度（边界聚集统计）
+    default_conf_override: 0.15        # 诊断用低置信度（尽量多召回以便看色彩）
+
+  video:                               # scripts/diagnose_video.py
+    frame_stride: 1
+    max_frames: 0                      # 0 = 全片
+    blur_alert_percentile: 5           # 清晰度告警分位（推荐阈值的目标告警率）
+    glare_alert_percentile: 95         # 高光占比分位
+    save_per_frame: false
+
+# -----------------------------------------------------------------------------
+# 真数据实验基准（Step 8 已实现，全部离线可复现）
+# -----------------------------------------------------------------------------
+experiments:
+  step8:
+    ablation:                          # scripts/run_seg_ablation.py
+      arms: ["A0", "A1"]
+      epochs: 60                       # 两组同预算，patience 同步设为 60 杜绝提前停止
+      protocol: "单变量对照：仅 imgsz 变化（640/batch8 vs 960/batch4），增强与优化超参完全一致"
+      result_json: "outputs/step8_experiments/ablation_a_seg.json"
+      best_weights: "weights/best_real_v2.pt"
+      best_meta: "weights/best_real_v2.json"
+      project_dir: "runs/segment/step8_ablation"
+
+    ripeness_gt:                       # scripts/eval_ripeness_gt.py
+      processed_dir: "data/processed/agnostic_seg"
+      raw_labelme_dir: "data/raw/strawberry/strawberry"
+      min_f1_gain: 0.01                # val Macro-F1 提升低于此值则不推荐改阈值
+      grid:                            # 只在 136 张 train 上搜索
+        green_max: [0.05, 0.55, 0.02]
+        turning_max: [0.45, 0.92, 0.02]
+        min_gap: 0.10
+      glare_injection:                 # 合成强补光压力测试（仅对真实成熟果）
+        target_ratio: [0.25, 0.35]
+      result_json: "outputs/step8_experiments/ripeness_gt_eval.json"
+      figure: "outputs/step8_experiments/ripeness_gt_confusion.png"
+
+    e2e:                               # scripts/run_pipeline.py
+      source: "data/samples/pan_demo.mp4"
+      output_dir: "outputs/step8_experiments/e2e_real"
+      save_vis: true
+
+# -----------------------------------------------------------------------------
+# 训练（分支 1，针对 8GB 显存 + Windows 多进程安全）
+# -----------------------------------------------------------------------------
+train:
+  epochs: 100
+  patience: 20
+  amp: true                         # 混合精度，降低 8GB 显存占用
+  workers: 2                        # Windows 下避免多进程 DataLoader 问题
+  batch: 8
+  imgsz: 640
+  name: "strawberry_agnostic_seg"
+  data: "data/processed/agnostic_seg/data.yaml"
+
+# -----------------------------------------------------------------------------
+# IO 与导出
+# -----------------------------------------------------------------------------
+io:
+  paths:
+    raw: "data/raw"
+    processed: "data/processed"
+    samples: "data/samples"
+    reports: "data/processed/reports"
+    agnostic_dataset: "data/processed/agnostic_seg"
+    vis_outputs: "outputs"
+  export:
+    report_json_indent: 2
+    save_intermediate: false
+    mask_ref_format: "placeholder"  # InstanceMask.mask_ref 编码格式（后续定义）

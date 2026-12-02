@@ -1,0 +1,38 @@
+# =============================================================================
+# 草莓植物工厂产量预测系统 —— Python 依赖
+# 目标环境：Python 3.10+ / RTX 4060 Ti Laptop (8GB) / Windows & Linux
+# =============================================================================
+# 【Step 1 说明】骨架与冒烟测试仅依赖 Python 标准库（dataclasses / enum /
+# json / pathlib / unittest），无需安装任何第三方包即可运行 tests/test_schemas.py。
+
+# --- 基础数值与配置 -----------------------------------------------------------
+numpy>=1.24
+PyYAML>=6.0
+
+# --- 视觉感知层（Step 2+ 使用）-----------------------------------------------
+torch>=2.0
+ultralytics>=8.1
+opencv-python>=4.8
+
+# 【Step 7 说明】torchvision 必须与 torch 的 CUDA 版本匹配。实测环境曾出现
+# torch 2.6.0+cu118 搭配 torchvision 0.21.0+cpu，训练在 NMS 处报
+# "Could not run 'torchvision::nms' with arguments from the 'CUDA' backend"。
+# 修复（与 torch 2.6.0+cu118 配套）：
+#   py -3.10 -m pip install --index-url https://download.pytorch.org/whl/cu118 \
+#       torchvision==0.21.0+cu118
+# 若使用 CPU-only torch，安装对应 +cpu 版本即可，无需 GPU 权重。
+
+# --- 数据契约（可选）---------------------------------------------------------
+# Step 1 采用标准库 dataclasses 实现 src/schemas/fruit_schema.py（零依赖）。
+# 后续如需声明式校验，可平滑替换为 Pydantic v2，字段名与 JSON 契约保持不变：
+# pydantic>=2.0
+
+# --- 跨帧追踪（Step 4）-------------------------------------------------------
+# 追踪器内置纯 NumPy 最小代价分配实现，无需额外依赖；scipy 若已安装会作为
+# 可选加速路径被延迟导入，缺失时自动回退，因此不列入必需依赖：
+# scipy>=1.10  # 可选
+
+# --- 测试（可选）-------------------------------------------------------------
+# tests/test_schemas.py 基于标准库 unittest 编写，直接 `python tests/test_schemas.py`
+# 即可运行；若习惯使用 pytest，安装后亦可自动收集 unittest.TestCase：
+# pytest>=7.0
